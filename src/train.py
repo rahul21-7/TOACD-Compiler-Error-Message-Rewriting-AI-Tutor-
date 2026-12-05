@@ -6,10 +6,7 @@ import sys
 import re
 import time
 from torch.utils.data import Dataset, DataLoader
-from transformers import T5ForConditionalGeneration, AutoTokenizer
-from torch.utils.tensorboard import SummaryWriter
 from torch.optim import AdamW
-from sklearn.model_selection import train_test_split
 
 # Ensure local imports from src/ work regardless of execution working directory
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -41,9 +38,17 @@ class CompilerErrorDataset(Dataset):
         input_text = prefix + item.get("error_message", "")
         
         fix_desc = ""
+        fix_code = ""
         if isinstance(item.get("suggested_fix"), dict):
-            fix_desc = item["suggested_fix"].get("description", "")
-        target_text = item.get("explanation", "") + " " + fix_desc
+            fix_desc = item["suggested_fix"].get("description", "").strip()
+            fix_code = item["suggested_fix"].get("code", "").strip()
+
+        target_parts = [item.get("explanation", "").strip()]
+        if fix_desc:
+            target_parts.append(fix_desc)
+        if fix_code:
+            target_parts.append(f"```cpp\n{fix_code}\n```")
+        target_text = "\n".join(p for p in target_parts if p)
 
         tokenized_input = self.tokenizer(
             input_text, max_length=self.max_input_len, padding="max_length",
@@ -54,10 +59,14 @@ class CompilerErrorDataset(Dataset):
             truncation=True, return_tensors="pt"
         )
 
+        labels = tokenized_target["input_ids"].squeeze().clone()
+        if self.tokenizer.pad_token_id is not None:
+            labels[labels == self.tokenizer.pad_token_id] = -100
+
         return {
-            "input_ids": tokenized_input["input_ids"].squeeze(), 
-            "attention_mask": tokenized_input["attention_mask"].squeeze(), 
-            "labels": tokenized_target["input_ids"].squeeze()
+            "input_ids": tokenized_input["input_ids"].squeeze(),
+            "attention_mask": tokenized_input["attention_mask"].squeeze(),
+            "labels": labels
         }
 
 # --- 2. Main Training Logic with Execution-Guided Validation ---
@@ -90,6 +99,9 @@ def main():
     print(f"Using device: {device}")
 
     # 2. Load Tokenizer and Model
+    from transformers import AutoTokenizer, T5ForConditionalGeneration
+    from torch.utils.tensorboard import SummaryWriter
+
     print(f"Loading model and tokenizer: {MODEL_NAME}")
     tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
     model = T5ForConditionalGeneration.from_pretrained(MODEL_NAME)
@@ -107,6 +119,8 @@ def main():
     print(f"Loaded {len(raw_data)} total examples.")
 
     # 4. Shuffle and Split Data (80% train, 20% validation)
+    from sklearn.model_selection import train_test_split
+
     print("Shuffling and splitting data (80/20 train/val split)...")
     random.shuffle(raw_data) 
     train_data, val_data = train_test_split(raw_data, test_size=0.2, random_state=42)
@@ -184,24 +198,19 @@ def main():
                     gen_ids = model.generate(
                         input_ids=inputs["input_ids"],
                         attention_mask=inputs["attention_mask"],
-                        max_length=256,
-                        num_beams=2,
+                        max_length=512,
+                        num_beams=4,
                         early_stopping=True
                     )
                 gen_text = tokenizer.decode(gen_ids[0], skip_special_tokens=True)
 
-                # Extract code candidate from generation or evaluate paired fix
+                # Strictly extract the generated code patch; never fall back to ground truth.
                 code_matches = re.findall(r"```(?:cpp|c\+\+)?(.*?)```", gen_text, re.DOTALL)
                 code_candidate = code_matches[0].strip() if code_matches else ""
 
-                if not code_candidate:
-                    fix = item.get("suggested_fix", {})
-                    code_candidate = fix.get("code", "") if isinstance(fix, dict) else ""
-
-                if code_candidate and code_candidate.strip():
-                    evaluated_count += 1
-                    if test_syntax_compilation(code_candidate):
-                        pass_count += 1
+                evaluated_count += 1
+                if code_candidate and test_syntax_compilation(code_candidate):
+                    pass_count += 1
 
             val_pass1 = (pass_count / evaluated_count * 100.0) if evaluated_count > 0 else 0.0
             writer.add_scalar("Metrics/Validation_Pass@1", val_pass1, epoch + 1)

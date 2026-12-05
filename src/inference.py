@@ -1,5 +1,6 @@
+import os
+import re
 import torch
-from transformers import T5ForConditionalGeneration, AutoTokenizer
 
 MODEL_PATH = "./fine_tuned_t5_compiler_tutor"
 
@@ -7,97 +8,97 @@ MODEL = None
 TOKENIZER = None
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-def load_model(model_path="./fine_tuned_t5_compiler_tutor"):
+
+def _configure_cpu_runtime() -> None:
+    """Tune PyTorch CPU intra-op threads for responsive offline inference."""
+    if DEVICE.type == "cpu":
+        cpu_count = os.cpu_count() or 2
+        torch.set_num_threads(max(1, cpu_count // 2))
+
+
+def load_model(model_path: str = MODEL_PATH, quantize_cpu: bool = True):
     """
-    Loads the model and tokenizer into the global variables.
-    This function is called ONLY ONCE when the app starts.
+    Load the local CodeT5 model and tokenizer offline (once per process).
+    Applies dynamic INT8 linear quantization on CPU for faster local inference.
     """
     global MODEL, TOKENIZER
-    
-    if MODEL is not None: # Don't reload if already loaded
-        return
-    print("Loading model from disk...")
-    TOKENIZER = AutoTokenizer.from_pretrained(model_path)
-    MODEL = T5ForConditionalGeneration.from_pretrained(model_path)
-    MODEL.to(DEVICE)
-    MODEL.eval()
+
+    if MODEL is not None and TOKENIZER is not None:
+        return MODEL, TOKENIZER
+
+    _configure_cpu_runtime()
+    from transformers import AutoTokenizer, T5ForConditionalGeneration
+
+    local_only = os.path.isdir(model_path)
+    print(f"Loading model from '{model_path}' (local_only={local_only})...")
+    TOKENIZER = AutoTokenizer.from_pretrained(model_path, local_files_only=local_only)
+    model = T5ForConditionalGeneration.from_pretrained(model_path, local_files_only=local_only)
+    model.eval()
+
+    if DEVICE.type == "cpu" and quantize_cpu:
+        try:
+            model = torch.ao.quantization.quantize_dynamic(
+                model, {torch.nn.Linear}, dtype=torch.qint8
+            )
+            print("Applied dynamic INT8 CPU quantization for local inference.")
+        except Exception as exc:
+            print(f"Skipping dynamic INT8 quantization ({exc}); using FP32 CPU.")
+
+    model.to(DEVICE)
+    MODEL = model
     print(f"Model loaded successfully to device: {DEVICE}")
+    return MODEL, TOKENIZER
 
-def explain_error(error_message):
-    """
-    Takes the raw error message from the command line and returns the model's output
-    """
 
+def extract_code_patch(generated_text: str) -> str:
+    """Extract a fenced C++ code patch from generated model output, if present."""
+    matches = re.findall(r"```(?:cpp|c\+\+)?\s*(.*?)```", generated_text or "", re.DOTALL)
+    return matches[0].strip() if matches else ""
+
+
+def explain_error(error_message: str, num_beams: int = 4) -> str:
+    """Translate a sanitized C++ compiler diagnostic into explanation + patch via Beam Search."""
     global MODEL, TOKENIZER
     if MODEL is None or TOKENIZER is None:
         load_model(MODEL_PATH)
-    
-    device = DEVICE
-    tokenizer = TOKENIZER
-    model = MODEL
 
-    # Synchronized with train.py prompt prefix
     prefix = "explain this C++ compiler error, detailing the specific cause and a solution: "
-    input_text = prefix + error_message
+    input_text = prefix + (error_message or "")
 
-    # Tokenize input
-    inputs = tokenizer(
+    inputs = TOKENIZER(
         input_text,
         max_length=512,
         padding="max_length",
         truncation=True,
-        return_tensors="pt"
+        return_tensors="pt",
     )
 
-    input_ids = inputs.input_ids.to(device)
-    attention_mask = inputs.attention_mask.to(device)
+    input_ids = inputs.input_ids.to(DEVICE)
+    attention_mask = inputs.attention_mask.to(DEVICE)
 
-    print("Generating explanation...")
-
-    #inference mode to reduce the computation and not keep track of grads, etc
-
-    with torch.no_grad():
-        output_sequences = model.generate(
-            input_ids = input_ids,
-            attention_mask = attention_mask,
-            max_length = 512, #max 
-            num_beams = 4,
-            early_stopping = True #stop when ccomplete sentence is formed 
+    with torch.inference_mode():
+        output_sequences = MODEL.generate(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            max_length=512,
+            num_beams=num_beams,
+            early_stopping=True,
         )
-    
-    generated_text = tokenizer.decode(
-        output_sequences[0],
-        skip_special_tokens = True
-    )
 
-    return generated_text
+    return TOKENIZER.decode(output_sequences[0], skip_special_tokens=True)
+
 
 def main():
-    test_error = """ main.cpp: In function ‘int main()’: main.cpp:4:5: error: ‘cout’ was not declared in this scope 4 | cout << "Hello, World!"; | ^~~~ main.cpp:2:1: note: ‘std::cout’ is defined in header ‘<iostream>’; did you forget to ‘#include <iostream>’? or a ‘using namespace std;’? """
-
+    test_error = (
+        "main.cpp: In function 'int main()': main.cpp:4:5: error: 'cout' was not declared "
+        "in this scope\n4 | cout << \"Hello, World!\";"
+    )
     explanation = explain_error(test_error)
+    print("\n" + "=" * 30)
+    print("Compiler error:\n" + test_error)
+    print("\nAI Explanation:\n" + explanation)
+    print("=" * 30)
 
-    print("\n" + "="*30)
-    print("Compiler error:")
-    print("="*30)
-    print(test_error)
-    print("\n" + "="*30)
-    print("AI Explanation:")
-    print("="*30)
-    print(explanation)
-    print("="*30)
 
 if __name__ == "__main__":
     main()
-
-#right now the model has been trained for 10 epochs and with a toy dataset, as a result it is not able to make accurate predictions but to prove that the model is trying to prerdict something, we can turn off skip_special_tokens
-
-#as of now, the dataset is very small, we are yet to find a dataset for this as a  result we cannot demonstrate its working
-
-#we have set the epochs to 20 for now and learning rate to be 0.003, this is giving me a good balance of running in a reasonable amount of time and getting the loss value to not skip the global minima
-
-#we'll train the model one more  time for more epochs and will try to get the loss vakue close to 0.5 if possiible, if not, unfortunately, the demonstration can only be ddone after we find our dataset, we'll do it next week
-
-# <pad> is a special token which is  padding which is the safest prediction for the transformer to make a prediction about, for the final code i"m enabling skip _special_tokens
-
-#we are using beam search for generating words which will always give the best output(prediction), but the output that is being given right now is not good enough due to lack of data, after getting a better dataset from programming platforms, we will be able to improve the accuracy of our model

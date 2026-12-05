@@ -17,10 +17,15 @@ import os
 import json
 import argparse
 import subprocess
+import sys
 import tempfile
 import re
 from typing import Dict, List, Any, Tuple
 import math
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
 
 def compute_token_f1(pred: str, target: str) -> Tuple[float, float, float]:
     """Computes precision, recall, and F1 token overlap between prediction and target."""
@@ -170,26 +175,35 @@ def run_benchmark(dataset_path: str, eval_samples: int = 50, mock: bool = False)
         metrics = evaluate_predictions(mock_data)
     else:
         if not os.path.exists(dataset_path):
-            print(f"Error: Dataset {dataset_path} not found.")
-            return
+            parent_candidate = os.path.join(os.path.dirname(SCRIPT_DIR), dataset_path)
+            if os.path.exists(parent_candidate):
+                dataset_path = parent_candidate
+            else:
+                print(f"Error: Dataset {dataset_path} not found.")
+                return
 
         with open(dataset_path, "r", encoding="utf-8") as f:
             data = json.load(f)
 
         data = data[:eval_samples]
         print(f"Loaded {len(data)} test examples from {dataset_path}.")
-        print("Note: If the fine-tuned model weights are not loaded, run with '--mock' to test the metric pipeline.")
-        
-        # Prepare mock/ground-truth pairing for evaluation
+
+        from inference import MODEL_PATH, explain_error, extract_code_patch, load_model
+        if not os.path.isdir(MODEL_PATH):
+            print(f"Error: Trained model directory '{MODEL_PATH}' not found. Train first or run with '--mock'.")
+            return
+
+        load_model(MODEL_PATH)
         eval_items = []
         for item in data:
+            error_msg = item.get("error_message", "")
             gt_expl = item.get("explanation", "")
-            gt_fix = item.get("suggested_fix", {})
-            gt_code = gt_fix.get("code", "") if isinstance(gt_fix, dict) else ""
+            pred_output = explain_error(error_msg)
+            pred_code = extract_code_patch(pred_output)
             eval_items.append({
-                "generated_explanation": gt_expl, # Target reference proxy
+                "generated_explanation": pred_output,
                 "ground_truth_explanation": gt_expl,
-                "generated_code": gt_code
+                "generated_code": pred_code,
             })
         metrics = evaluate_predictions(eval_items)
 
