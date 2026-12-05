@@ -173,6 +173,8 @@ def run_benchmark(dataset_path: str, eval_samples: int = 50, mock: bool = False)
             }
         ]
         metrics = evaluate_predictions(mock_data)
+        metrics["evaluation_mode"] = "synthetic_mock_pipeline_verification"
+        metrics["note"] = "Run evaluate.py without --mock after training fine_tuned_t5_compiler_tutor for real held-out metrics."
     else:
         if not os.path.exists(dataset_path):
             parent_candidate = os.path.join(os.path.dirname(SCRIPT_DIR), dataset_path)

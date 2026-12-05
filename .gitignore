@@ -8,6 +8,7 @@ venv/
 # Model weights & training logs
 fine_tuned_t5_compiler_tutor/
 runs/
+evaluation_report.json
 .gradio/
 _temp.o
 _temp.cpp
